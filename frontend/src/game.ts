@@ -22,6 +22,16 @@ export class FungiGame {
   private isProcessing = false;
   private previewPathCoord: HexCoord | null = null;
 
+  private replayState = {
+    isActive: false,
+    currentStep: 0,
+    isPlaying: false,
+    playInterval: null as any,
+    playSpeed: 800,
+    originalGameState: null as GameState | null,
+    replayGrid: null as HexGridRenderer | null,
+  };
+
   constructor() {
     const hexContainer = document.getElementById('hex-container')!;
     const panelContainer = document.getElementById('panel-container')!;
@@ -260,7 +270,8 @@ export class FungiGame {
           ${stars === 3 ? '完美！你找到了最优解！' : stars === 2 ? '表现不错，还能更优！' : '再接再厉，寻找更短的路径！'}
         </div>
         <div style="display: flex; gap: 10px; flex-direction: column;">
-          ${this.selectedLevel < 5 ? `<button class="btn btn-primary" id="next-level-btn">🚀 下一关</button>` : ''}
+          <button class="btn btn-primary" id="replay-review-btn">🎬 查看复盘</button>
+          ${this.selectedLevel < 5 ? `<button class="btn btn-secondary" id="next-level-btn">🚀 下一关</button>` : ''}
           <button class="btn btn-secondary" id="replay-btn">🔄 再玩一次</button>
         </div>
       </div>
@@ -281,6 +292,12 @@ export class FungiGame {
     replayBtn.addEventListener('click', () => {
       document.body.removeChild(modal);
       this.startNewGame(this.selectedLevel);
+    });
+
+    const replayReviewBtn = modal.querySelector('#replay-review-btn')!;
+    replayReviewBtn.addEventListener('click', () => {
+      document.body.removeChild(modal);
+      this.startReplay();
     });
   }
 
@@ -440,5 +457,303 @@ export class FungiGame {
     if (processing || this.gameState) {
       this.renderPanel();
     }
+  }
+
+  private startReplay(): void {
+    if (!this.gameState) return;
+
+    this.replayState.originalGameState = JSON.parse(JSON.stringify(this.gameState));
+    this.replayState.isActive = true;
+    this.replayState.currentStep = 0;
+    this.replayState.isPlaying = false;
+
+    const modal = document.createElement('div');
+    modal.className = 'replay-modal';
+    modal.id = 'replay-modal';
+
+    const totalSteps = this.gameState.myceliumCells.length - 1;
+
+    modal.innerHTML = `
+      <div class="replay-modal-content">
+        <div class="replay-header">
+          <div class="replay-title">🎬 本局复盘</div>
+          <div class="replay-subtitle">第 ${this.gameState.level} 关 · 共 ${totalSteps} 步</div>
+          <button class="replay-close-btn" id="replay-close-btn">✕</button>
+        </div>
+        <div class="replay-body">
+          <div id="replay-hex-container" class="replay-hex-container"></div>
+          <div class="replay-sidebar">
+            <div class="replay-info-card">
+              <div class="replay-info-label">当前步数</div>
+              <div class="replay-info-value" id="replay-current-step">0</div>
+              <div class="replay-info-divider">/</div>
+              <div class="replay-info-label">总步数</div>
+              <div class="replay-info-value" id="replay-total-steps">${totalSteps}</div>
+            </div>
+            <div class="replay-info-card">
+              <div class="replay-info-label">最优步数</div>
+              <div class="replay-info-value info">${this.gameState.optimalSteps}</div>
+            </div>
+            <div class="replay-info-card">
+              <div class="replay-info-label">已连接营养源</div>
+              <div class="replay-info-value" id="replay-nutrient-count">0/${this.gameState.nutrients.length}</div>
+            </div>
+            <div class="replay-legend">
+              <div class="section-title">步骤说明</div>
+              <div id="replay-step-description" class="replay-step-description">点击播放按钮开始复盘</div>
+            </div>
+          </div>
+        </div>
+        <div class="replay-controls">
+          <button class="replay-control-btn" id="replay-speed-btn" title="播放速度">1x</button>
+          <button class="replay-control-btn" id="replay-first-btn" title="跳到开始">⏮</button>
+          <button class="replay-control-btn" id="replay-prev-btn" title="上一步">◀</button>
+          <button class="replay-control-btn replay-play-btn" id="replay-play-btn" title="播放">▶</button>
+          <button class="replay-control-btn" id="replay-next-btn" title="下一步">▶</button>
+          <button class="replay-control-btn" id="replay-last-btn" title="跳到结尾">⏭</button>
+        </div>
+        <div class="replay-progress">
+          <input type="range" id="replay-slider" min="0" max="${totalSteps}" value="0" step="1">
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(modal);
+
+    const replayContainer = modal.querySelector('#replay-hex-container') as HTMLElement;
+    this.replayState.replayGrid = new HexGridRenderer({
+      container: replayContainer,
+      size: 32,
+    });
+
+    this.renderReplayStep(0);
+
+    this.bindReplayControls(modal);
+  }
+
+  private bindReplayControls(modal: HTMLElement): void {
+    const playBtn = modal.querySelector('#replay-play-btn') as HTMLButtonElement;
+    const prevBtn = modal.querySelector('#replay-prev-btn') as HTMLButtonElement;
+    const nextBtn = modal.querySelector('#replay-next-btn') as HTMLButtonElement;
+    const firstBtn = modal.querySelector('#replay-first-btn') as HTMLButtonElement;
+    const lastBtn = modal.querySelector('#replay-last-btn') as HTMLButtonElement;
+    const speedBtn = modal.querySelector('#replay-speed-btn') as HTMLButtonElement;
+    const closeBtn = modal.querySelector('#replay-close-btn') as HTMLButtonElement;
+    const slider = modal.querySelector('#replay-slider') as HTMLInputElement;
+
+    const speeds = [400, 800, 1200, 2000];
+    const speedLabels = ['2x', '1x', '0.5x', '0.25x'];
+    let speedIndex = 1;
+
+    playBtn.addEventListener('click', () => {
+      if (this.replayState.isPlaying) {
+        this.pauseReplay();
+        playBtn.textContent = '▶';
+        playBtn.title = '播放';
+      } else {
+        this.playReplay();
+        playBtn.textContent = '⏸';
+        playBtn.title = '暂停';
+      }
+    });
+
+    prevBtn.addEventListener('click', () => this.prevStep());
+    nextBtn.addEventListener('click', () => this.nextStep());
+    firstBtn.addEventListener('click', () => this.goToStep(0));
+    lastBtn.addEventListener('click', () => {
+      const totalSteps = this.replayState.originalGameState!.myceliumCells.length - 1;
+      this.goToStep(totalSteps);
+    });
+
+    speedBtn.addEventListener('click', () => {
+      speedIndex = (speedIndex + 1) % speeds.length;
+      this.replayState.playSpeed = speeds[speedIndex];
+      speedBtn.textContent = speedLabels[speedIndex];
+    });
+
+    slider.addEventListener('input', (e) => {
+      const step = parseInt((e.target as HTMLInputElement).value);
+      this.goToStep(step);
+    });
+
+    closeBtn.addEventListener('click', () => this.closeReplay());
+
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) {
+        this.closeReplay();
+      }
+    });
+  }
+
+  private createReplayState(stepIndex: number): GameState {
+    const original = this.replayState.originalGameState!;
+    const state = JSON.parse(JSON.stringify(original)) as GameState;
+
+    const cellsToShow = state.myceliumCells.slice(0, stepIndex + 1);
+    state.myceliumCells = cellsToShow;
+    state.steps = stepIndex;
+
+    for (const key of Object.keys(state.cells)) {
+      const cell = state.cells[key];
+      if (cell.type === HexType.MYCELIUM) {
+        cell.type = HexType.EMPTY;
+      }
+    }
+
+    const connectedNutrients: string[] = [];
+    for (let i = 1; i <= stepIndex; i++) {
+      const coord = original.myceliumCells[i];
+      const key = coordKey(coord);
+      const cell = state.cells[key];
+      if (cell) {
+        if (cell.nutrientId) {
+          connectedNutrients.push(cell.nutrientId);
+        }
+        if (cell.type !== HexType.START) {
+          cell.type = HexType.MYCELIUM;
+        }
+      }
+    }
+
+    state.connectedNutrients = connectedNutrients;
+
+    return state;
+  }
+
+  private renderReplayStep(stepIndex: number): void {
+    if (!this.replayState.replayGrid || !this.replayState.originalGameState) return;
+
+    this.replayState.currentStep = stepIndex;
+    const replayState = this.createReplayState(stepIndex);
+    this.replayState.replayGrid.setGameState(replayState);
+
+    const currentStepEl = document.getElementById('replay-current-step');
+    const nutrientCountEl = document.getElementById('replay-nutrient-count');
+    const stepDescEl = document.getElementById('replay-step-description');
+    const slider = document.getElementById('replay-slider') as HTMLInputElement;
+
+    if (currentStepEl) currentStepEl.textContent = String(stepIndex);
+    if (slider) slider.value = String(stepIndex);
+    if (nutrientCountEl) {
+      nutrientCountEl.textContent = `${replayState.connectedNutrients.length}/${replayState.nutrients.length}`;
+    }
+
+    if (stepDescEl) {
+      if (stepIndex === 0) {
+        stepDescEl.textContent = '🏠 初始状态：菌丝从起点开始';
+      } else {
+        const coord = this.replayState.originalGameState.myceliumCells[stepIndex];
+        const originalCell = this.replayState.originalGameState.cells[coordKey(coord)];
+        const isNutrient = originalCell?.nutrientId;
+
+        if (isNutrient) {
+          const nutrientNum = replayState.connectedNutrients.length;
+          stepDescEl.textContent = `第 ${stepIndex} 步：蔓延到 (${coord.q}, ${coord.r})，连接第 ${nutrientNum} 个营养源 🎉`;
+        } else {
+          stepDescEl.textContent = `第 ${stepIndex} 步：蔓延到 (${coord.q}, ${coord.r})`;
+        }
+      }
+    }
+
+    const totalSteps = this.replayState.originalGameState.myceliumCells.length - 1;
+    if (stepIndex >= totalSteps && this.replayState.isPlaying) {
+      this.pauseReplay();
+      const playBtn = document.getElementById('replay-play-btn') as HTMLButtonElement;
+      if (playBtn) {
+        playBtn.textContent = '▶';
+        playBtn.title = '播放';
+      }
+    }
+  }
+
+  private playReplay(): void {
+    if (this.replayState.isPlaying) return;
+
+    const totalSteps = this.replayState.originalGameState!.myceliumCells.length - 1;
+    if (this.replayState.currentStep >= totalSteps) {
+      this.replayState.currentStep = 0;
+      this.renderReplayStep(0);
+    }
+
+    this.replayState.isPlaying = true;
+    this.replayState.playInterval = setInterval(() => {
+      const nextStep = this.replayState.currentStep + 1;
+      if (nextStep <= totalSteps) {
+        this.renderReplayStep(nextStep);
+      } else {
+        this.pauseReplay();
+        const playBtn = document.getElementById('replay-play-btn') as HTMLButtonElement;
+        if (playBtn) {
+          playBtn.textContent = '▶';
+          playBtn.title = '播放';
+        }
+      }
+    }, this.replayState.playSpeed);
+  }
+
+  private pauseReplay(): void {
+    this.replayState.isPlaying = false;
+    if (this.replayState.playInterval) {
+      clearInterval(this.replayState.playInterval);
+      this.replayState.playInterval = null;
+    }
+  }
+
+  private prevStep(): void {
+    if (this.replayState.isPlaying) {
+      this.pauseReplay();
+      const playBtn = document.getElementById('replay-play-btn') as HTMLButtonElement;
+      if (playBtn) {
+        playBtn.textContent = '▶';
+        playBtn.title = '播放';
+      }
+    }
+    const newStep = Math.max(0, this.replayState.currentStep - 1);
+    this.renderReplayStep(newStep);
+  }
+
+  private nextStep(): void {
+    if (this.replayState.isPlaying) {
+      this.pauseReplay();
+      const playBtn = document.getElementById('replay-play-btn') as HTMLButtonElement;
+      if (playBtn) {
+        playBtn.textContent = '▶';
+        playBtn.title = '播放';
+      }
+    }
+    const totalSteps = this.replayState.originalGameState!.myceliumCells.length - 1;
+    const newStep = Math.min(totalSteps, this.replayState.currentStep + 1);
+    this.renderReplayStep(newStep);
+  }
+
+  private goToStep(step: number): void {
+    if (this.replayState.isPlaying) {
+      this.pauseReplay();
+      const playBtn = document.getElementById('replay-play-btn') as HTMLButtonElement;
+      if (playBtn) {
+        playBtn.textContent = '▶';
+        playBtn.title = '播放';
+      }
+    }
+    const totalSteps = this.replayState.originalGameState!.myceliumCells.length - 1;
+    const clampedStep = Math.max(0, Math.min(totalSteps, step));
+    this.renderReplayStep(clampedStep);
+  }
+
+  private closeReplay(): void {
+    this.pauseReplay();
+    this.replayState.isActive = false;
+
+    if (this.replayState.replayGrid) {
+      this.replayState.replayGrid.destroy();
+      this.replayState.replayGrid = null;
+    }
+
+    const modal = document.getElementById('replay-modal');
+    if (modal && modal.parentNode) {
+      modal.parentNode.removeChild(modal);
+    }
+
+    this.replayState.originalGameState = null;
   }
 }
